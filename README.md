@@ -23,11 +23,11 @@ The password is bcrypt-hashed in the Caddyfile (hash generated with `caddy hash-
 | Auth directive | `basic_auth` | `basic_auth` | ✅ |
 | Password hashing | bcrypt via `caddy hash-password` | bcrypt via `caddy hash-password` | ✅ |
 | Proxy target | `reverse_proxy manticore:9308` | `reverse_proxy manticore:9308` | ✅ |
-| Site block / TLS | `:9308 { }` — plain HTTP, no TLS/ACME | `{$MANTICORE_DOMAIN} { tls ... }` — TLS via Let's Encrypt | ❌ deliberate |
+| Site block / TLS | `:{$PROXY_LISTEN_PORT:8080} { }` — plain HTTP, no TLS/ACME, listens on 8080 | `{$MANTICORE_DOMAIN} { tls ... }` — TLS via Let's Encrypt | ❌ deliberate |
 
 The single deliberate difference is the site-block wrapper: the CI pipeline has no public domain and no port 80 reachable for an ACME challenge, so TLS is impossible there. The directives inside the block are verbatim from prod.
 
-Note on ports: Caddy listens on `:9308` and forwards to `manticore:9308` — same number, different hosts (the proxy's listen port and the engine's HTTP API port). Intentional, not a typo.
+Note on ports: Caddy listens on **8080** and forwards to **`manticore:9308`** (the engine's HTTP API port). These are deliberately different. On git.drupalcode.org the GitLab runner uses the Kubernetes executor, where the engine and proxy containers share a single pod and a single `localhost`; two containers cannot both bind 9308, so the proxy must listen elsewhere. The listen port is `PROXY_LISTEN_PORT` (default 8080) and can be overridden on a Docker-executor host if a full prod-port mirror is ever wanted.
 
 **Maintenance:** the Caddy version pin must be bumped in lockstep with prod on the yearly maintenance pass. Bump deliberately, never float.
 
@@ -39,21 +39,21 @@ In `search_api_manticore`'s `.gitlab-ci.yml`, on job(s) running kernel/functiona
 services:
   - name: manticoresearch/manticore:25.0.0
     alias: manticore
-  - name: ghcr.io/dillix/manticore-ci-proxy:1.0.0
+  - name: ghcr.io/dillix/manticore-ci-proxy:1.1.0
     alias: manticore-proxy
 ```
 
-The `manticore` alias must be exactly that, because the baked-in Caddyfile forwards to `reverse_proxy manticore:9308` and resolves the name on the job network. Test code targets `http://manticore-proxy:9308` with Basic Auth (`drupal` / `test`); Caddy authenticates and forwards to the engine. Always pin an exact image version tag, never `latest`.
+The `manticore` alias must be exactly that, because the baked-in Caddyfile forwards to `reverse_proxy manticore:9308` and resolves the name on the job network. Test code targets `http://manticore-proxy:8080` with Basic Auth (`drupal` / `test`); Caddy authenticates and forwards to the engine on 9308. Always pin an exact image version tag, never `latest`.
 
 ## Releasing
 
 Push a `vX.Y.Z` git tag:
 
 ```sh
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 GitHub Actions builds the image and pushes it to GHCR as `ghcr.io/dillix/manticore-ci-proxy:X.Y.Z` (plus `X.Y` and `latest`).
 
-After the **first** publish, make the GHCR package public — Profile → Packages → `manticore-ci-proxy` → Package settings → Change visibility → Public — so drupalcode.org CI can pull it anonymously.
+The GHCR package is already public (set once after the first publish: Profile → Packages → `manticore-ci-proxy` → Package settings → Change visibility → Public), so drupalcode.org CI can pull it anonymously.
