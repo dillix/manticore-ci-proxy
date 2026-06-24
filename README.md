@@ -37,7 +37,7 @@ In `search_api_manticore`'s `.gitlab-ci.yml`, on job(s) running kernel/functiona
 
 ```yaml
 services:
-  - name: manticoresearch/manticore:25.0.0
+  - name: manticoresearch/manticore:27.1.5
     alias: manticore
   - name: ghcr.io/dillix/manticore-ci-proxy:1.1.0
     alias: manticore-proxy
