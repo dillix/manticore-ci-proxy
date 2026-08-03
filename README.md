@@ -1,4 +1,4 @@
-# manticore-ci-proxy
+# manticore-ci
 
 ## What this is
 
@@ -57,3 +57,5 @@ git push origin v1.1.0
 GitHub Actions builds the image and pushes it to GHCR as `ghcr.io/dillix/manticore-ci-proxy:X.Y.Z` (plus `X.Y` and `latest`).
 
 The GHCR package is already public (set once after the first publish: Profile → Packages → `manticore-ci-proxy` → Package settings → Change visibility → Public), so drupalcode.org CI can pull it anonymously.
+
+Note the mismatch: the repository is `manticore-ci`, but the published package is still `manticore-ci-proxy`. GHCR packages can't be renamed, so that's the name it keeps until a new image is published under the new name — a later, separate piece of work. When that happens, the new package starts out private again and will need the same one-time visibility change before drupalcode.org can pull it anonymously.
