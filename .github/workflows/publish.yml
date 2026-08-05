@@ -1,4 +1,4 @@
-name: Publish CI proxy image
+name: Publish manticore-ci image
 
 on:
   push:
@@ -16,6 +16,51 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # The engine version does not appear in the published tag. This step is a
+      # consistency guard, not a tag input: the FROM pin is the single source of
+      # truth for which engine ships, and the label below is a second
+      # hand-written copy of that fact. Comparing them here means a bump that
+      # touches only one of the two fails the build instead of shipping an image
+      # that misdescribes itself.
+      #
+      # Deliberately before login and build, so a mismatch fails in seconds
+      # rather than after a full image build.
+      - name: Verify engine version is consistent
+        run: |
+          set -euo pipefail
+
+          # head -n1 on a multi-stage Dockerfile would silently pick the wrong
+          # line, so require exactly one FROM instead of tolerating several.
+          # `|| true` is load-bearing: grep -c exits 1 on zero matches and 2 on
+          # a missing file, either of which would abort this step under `set -e`
+          # before any ::error:: below could explain why. The :-0 default covers
+          # the missing-file case, where grep prints nothing at all — an empty
+          # string here would make the test below exit 2, which `set -e` ignores
+          # inside an `if` condition, and the check would fall through silently.
+          from_count=$(grep -cE '^FROM[[:space:]]' Dockerfile || true)
+          if [ "${from_count:-0}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 FROM line in Dockerfile, found ${from_count:-0}."
+            exit 1
+          fi
+
+          engine=$(sed -En 's|^FROM[[:space:]]+manticoresearch/manticore:([^[:space:]@]+).*|\1|p' Dockerfile)
+          if [ -z "$engine" ]; then
+            echo "::error::Could not read the engine version from the Dockerfile FROM line."
+            exit 1
+          fi
+          if ! printf '%s' "$engine" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Engine version '${engine}' is not N.N.N. The base image must be pinned to an exact version, never a floating tag or a bare digest."
+            exit 1
+          fi
+
+          label=$(sed -En 's|^LABEL org\.dillix\.manticore-ci\.engine-version="(.*)"|\1|p' Dockerfile)
+          if [ "$engine" != "$label" ]; then
+            echo "::error::Dockerfile FROM says '${engine}' but org.dillix.manticore-ci.engine-version says '${label:-<missing>}'. Bump both together."
+            exit 1
+          fi
+
+          echo "Engine version: ${engine}"
+
       - name: Log in to GHCR
         uses: docker/login-action@v3
         with:
@@ -27,11 +72,41 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/dillix/manticore-ci-proxy
+          images: ghcr.io/dillix/manticore-ci
+          # Plain semver tags: 2.0.0 and 2.0. No engine suffix.
+          #
+          # An earlier design published X.Y.Z-mc<engine>. It was dropped because
+          # it never enforced anything: publication happens only on a git tag, so
+          # bumping the engine already forces a new image version. The real
+          # guards are the build-time FROM/label cross-check above and the rule
+          # that this image and dillix/manticore-docker bump together. What the
+          # suffix did add was a pull failure for anyone who wrote the obvious
+          # :2.0.0. Which engine a release carries is in the README's
+          # compatibility table and in the image's own labels.
+          #
+          # latest=false is deliberate and stays: an engine-pinned image whose
+          # purpose is matching production must not offer a tag that floats
+          # across engine versions. See README, "Version pinning".
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+
+      # With latest=false, a workflow_dispatch run on a branch ref produces no
+      # semver tags at all. Publishing an untagged image is worse than failing.
+      # Dispatching against a tag ref still works normally.
+      - name: Fail if no tags were computed
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TAGS//[[:space:]]/}" ]; then
+            echo "::error::No image tags were computed. Publish by pushing a vX.Y.Z tag, or dispatch this workflow against a tag ref."
+            exit 1
+          fi
+          echo "Tags:"
+          printf '%s\n' "$TAGS"
 
       - name: Build and push
         uses: docker/build-push-action@v6

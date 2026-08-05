@@ -2,60 +2,179 @@
 
 ## What this is
 
-A CI-only Docker image: [Caddy](https://caddyserver.com/) with a baked-in Caddyfile that puts HTTP Basic Auth in front of an ephemeral Manticore engine during the [search_api_manticore](https://www.drupal.org/project/search_api_manticore) Drupal module's GitLab CI. It mirrors the production topology of [dillix/manticore-docker](https://github.com/dillix/manticore-docker) — Caddy and Manticore as two containers on one network — minus TLS. It is never used in production.
+A CI-only Docker image: [Manticore Search](https://manticoresearch.com/) with engine-native authentication already bootstrapped, for the [search_api_manticore](https://www.drupal.org/project/search_api_manticore) Drupal module's GitLab CI. One container — the engine authenticates requests itself, so there is nothing in front of it.
+
+It is never used in production. Production is [dillix/manticore-docker](https://github.com/dillix/manticore-docker).
 
 ## Why it exists
 
-Manticore Search has no native authentication; in production, access is guarded by a Caddy reverse proxy with HTTP Basic Auth. The module's connector therefore sends authenticated requests, and CI must test that round-trip green — not skip it. A skipped auth test is a false-green anti-pattern: the suite passes while the auth path is never exercised. So CI needs a reverse proxy in front of the engine, just like prod, and this image is that proxy.
+The module's connector sends authenticated requests, and CI must test that round trip green rather than skip it — a skipped auth test is a false green, where the suite passes while the auth path is never exercised. So CI needs an engine that actually demands credentials, and it needs to demand them the same way production does. Manticore authenticates natively, so this image bootstraps a user, grants it, and asserts that unauthenticated requests are refused before it reports ready.
 
-## CI test credentials (NOT secrets)
+Version 1.x did this with a Caddy reverse proxy in front of an unauthenticated engine, because the engine had no authentication of its own. That is no longer true, and the proxy is gone. See [Migrating from 1.x](#migrating-from-1x).
 
-- **username:** `drupal`
-- **password:** `test`
+## Parity with production
 
-The password is bcrypt-hashed in the Caddyfile (hash generated with `caddy hash-password` from the pinned Caddy binary). These are fixed, public, CI-only test credentials. Committing them is safe because they guard an ephemeral Manticore engine that lives on the runner's internal job network for the lifetime of a single CI job — there is nothing to steal and nowhere to use them. They are deliberately separate from any real dillix production credentials and must never be reused anywhere else.
+What matches [dillix/manticore-docker](https://github.com/dillix/manticore-docker): the engine version, pinned to the same release in both; the authentication mechanism, engine-native in both rather than bolted on in front; the grant set the connector's user holds, `read`, `write` and `schema`; and HTTP Basic as the scheme the connector authenticates with. The credential path the tests exercise is the credential path production runs.
 
-## Parity with prod
+What deliberately does not match: **there is no TLS and no proxy hop here.** In production the connector reaches the engine through Caddy over HTTPS; in CI it reaches the engine directly on 9308 over plain HTTP. The scheme differs and one network hop is absent. This is not an oversight and it is not fixable: a CI pipeline has no public domain and no port 80 reachable for an ACME challenge, so there is no certificate to be had. Caddy's job in production is terminating TLS, not authenticating — authentication moved into the engine, which is the part CI reproduces exactly.
 
-| Aspect | This image (CI) | [manticore-docker](https://github.com/dillix/manticore-docker) (prod) | Match? |
-|---|---|---|---|
-| Caddy version | `caddy:2.11.4-alpine` (pinned) | same pin | ✅ |
-| Auth directive | `basic_auth` | `basic_auth` | ✅ |
-| Password hashing | bcrypt via `caddy hash-password` | bcrypt via `caddy hash-password` | ✅ |
-| Proxy target | `reverse_proxy manticore:9308` | `reverse_proxy manticore:9308` | ✅ |
-| Site block / TLS | `:{$PROXY_LISTEN_PORT:8080} { }` — plain HTTP, no TLS/ACME, listens on 8080 | `{$MANTICORE_DOMAIN} { tls ... }` — TLS via Let's Encrypt | ❌ deliberate |
+So a test passing here does not prove the TLS edge works. It proves the authenticated round trip works, which is what the module's connector actually implements.
 
-The single deliberate difference is the site-block wrapper: the CI pipeline has no public domain and no port 80 reachable for an ACME challenge, so TLS is impossible there. The directives inside the block are verbatim from prod.
+## How to use it
 
-Note on ports: Caddy listens on **8080** and forwards to **`manticore:9308`** (the engine's HTTP API port). These are deliberately different. On git.drupalcode.org the GitLab runner uses the Kubernetes executor, where the engine and proxy containers share a single pod and a single `localhost`; two containers cannot both bind 9308, so the proxy must listen elsewhere. The listen port is `PROXY_LISTEN_PORT` (default 8080) and can be overridden on a Docker-executor host if a full prod-port mirror is ever wanted.
-
-**Maintenance:** the Caddy version pin must be bumped in lockstep with prod on the yearly maintenance pass. Bump deliberately, never float.
-
-## Usage in GitLab CI
-
-In `search_api_manticore`'s `.gitlab-ci.yml`, on job(s) running kernel/functional tests that need an authenticated Manticore:
+In `search_api_manticore`'s `.gitlab-ci.yml`, on the job(s) running kernel and functional tests:
 
 ```yaml
-services:
-  - name: manticoresearch/manticore:27.1.5
-    alias: manticore
-  - name: ghcr.io/dillix/manticore-ci-proxy:1.1.0
-    alias: manticore-proxy
+variables:
+  MANTICORE_URL: http://manticore:9308
+  MANTICORE_USERNAME: drupal
+  MANTICORE_PASSWORD: ci-test-password
+
+.with-manticore: &with-manticore
+  - alias: manticore
+    name: ghcr.io/dillix/manticore-ci:2.0.0
+    variables:
+      searchd_not_terms_only_allowed: "1"
 ```
 
-The `manticore` alias must be exactly that, because the baked-in Caddyfile forwards to `reverse_proxy manticore:9308` and resolves the name on the job network. Test code targets `http://manticore-proxy:8080` with Basic Auth (`drupal` / `test`); Caddy authenticates and forwards to the engine on 9308. Always pin an exact image version tag, never `latest`.
+One service, not two. Always pin an exact tag; there is no `latest` to fall back on.
+
+Then wait for it, and **poll for HTTP 200 specifically**:
+
+```yaml
+before_script:
+  # Ready only on 200. The startup census is 000 -> 401 -> 403 -> 200: the 403
+  # is the window between CREATE USER and the grants landing, so a loop that
+  # accepts "anything other than 401" starts the suite against a user that
+  # exists but has no permissions yet.
+  - >-
+    timeout 60 bash -c 'until [ "$(curl -s -o /dev/null -w "%{http_code}" -u
+    "$MANTICORE_USERNAME:$MANTICORE_PASSWORD" -X POST "$MANTICORE_URL/sql?mode=raw"
+    -d "query=SHOW STATUS")" = "200" ]; do sleep 2; done'
+  # Negative guard: an unauthenticated request must be refused. This proves
+  # searchd_auth actually took effect — if it were ever dropped, the engine
+  # would answer 200 anonymously and every credential check in the suite would
+  # be a false green. Same URL as the loop above, deliberately: a guard aimed
+  # at a different endpoint than the tests use stops guarding the tests.
+  - >-
+    code=$(curl -s -o /dev/null -w "%{http_code}"
+    -X POST "$MANTICORE_URL/sql?mode=raw" -d "query=SHOW STATUS");
+    if [ "$code" != "401" ]; then
+    echo "Auth guard: expected 401 from an unauthenticated request, got $code";
+    exit 1; fi
+```
+
+The `manticore` alias is not load-bearing to the image the way it was to the 1.x proxy — nothing inside resolves it — but `MANTICORE_URL` must match whatever alias you choose.
+
+`SHOW STATUS` is the right probe because it needs the `schema` grant, so a 200 proves the credential *and* the grants, not the credential alone.
+
+## The credentials
+
+- **username:** `drupal`
+- **password:** `ci-test-password`
+
+Overridable with `MC_CI_USER` and `MC_CI_PASSWORD`, but the defaults are what CI uses.
+
+These are public by design. They guard an ephemeral engine reachable only on the runner's internal job network, for the lifetime of a single job — there is nothing to steal and nowhere to use it. They are deliberately separate from any real dillix production credential and must never be reused anywhere else.
+
+Two constraints on any replacement password:
+
+- **At least 8 characters.** The engine rejects anything shorter outright.
+- **`[A-Za-z0-9_.-]` only.** Statements travel in a form-urlencoded body and land in a SQL string literal, so `&`, `=`, `+` or a quote would corrupt the request or the statement.
+
+The same alphabet applies to the username. The entrypoint checks both before it does anything else and refuses to proceed if either fails — it logs the reason and stops the container rather than starting an engine that cannot serve its purpose.
+
+## What the container does at startup
+
+The bootstrap runs in the background while the stock entrypoint starts the daemon in the foreground, so `searchd` ends up as PID 1 and the container's lifetime is the daemon's lifetime. In order, it:
+
+1. validates `MC_CI_USER` and `MC_CI_PASSWORD`;
+2. polls `SHOW STATUS` as the CI user over HTTP Basic until it answers 200, for up to 30 seconds — an authenticated request is the only probe that distinguishes "listening" from "ready", since anonymous responses are byte-identical in both states;
+3. bootstraps an `admin` account whose 32-character password is generated fresh at every container start and **stored nowhere** — nothing outside the entrypoint ever needs it;
+4. creates the CI user;
+5. grants `read`, `write` and `schema` on `*`;
+6. re-runs the authenticated probe, so the credential is proven rather than assumed;
+7. asserts that an *unauthenticated* request is refused with 401 — a 200 here is fatal, because it would mean authentication is not enforced at all;
+8. logs `[ci-bootstrap] READY`.
+
+Steps 3 to 5 are skipped on a restart: the probe in step 2 answers 200 on its first attempt and the container reports ready without mutating anything. The two verifications, steps 6 and 7, do re-run — they are cheap, and they are the whole point.
+
+Cold start to the first authenticated 200 is roughly 1.5 seconds, of which the bootstrap itself is about half a second.
+
+One cosmetic note, so it does not surprise anyone reading `ps` inside the image: the bootstrapper is left as a defunct process for the container's lifetime, because `searchd` as PID 1 does not reap it. One PID slot, no functional consequence, accepted deliberately — the only fix is a reaping init at PID 1, which is the slot this design gives to the daemon.
+
+## When it fails
+
+**The container exits rather than lingering.** This is deliberate. A service container that cannot serve its purpose should be dead: otherwise it stays `Up`, answers 401 to everything, and the job fails a minute later in the test suite, somewhere other than the cause. Failing as a *service* failure points at the actual problem.
+
+**The exit code is 0.** The entrypoint stops the container by sending `SIGTERM` to PID 1, and `searchd` shuts down cleanly on `SIGTERM`, so the container's exit status says nothing about why it went away. **The reason is in the service log, not the exit status.** Look for:
+
+```
+[ci-bootstrap] FATAL: ...
+```
+
+GitLab does not surface service container logs by default. Turn them on with:
+
+```yaml
+variables:
+  CI_DEBUG_SERVICES: "true"
+```
+
+Logs from every service container are then streamed into the job trace alongside the job's own output, each line prefixed with the container's alias — so the `FATAL` line appears inline, prefixed `manticore`. GitLab's [documentation](https://docs.gitlab.com/ci/services/) warns that this setting may reveal masked variables and that capturing service logs has storage and performance costs. For this image the first half of that warning does not apply: its credentials are public by design and already sit in plain text in the same `.gitlab-ci.yml`, so there is nothing here for the trace to leak. If your pipeline has other masked variables, that is a judgement call about those — but nothing about this service argues against switching it on when you need it.
+
+## Version pinning
+
+Image tags are plain semver — `2.0.0`, `2.0`. The tag does not name the engine, so use this table to find which engine a release carries:
+
+| Image tag | Manticore engine |
+|---|---|
+| `2.0.0` | 27.1.5 |
+
+Add a row per release. The engine a given image carries is also readable from the image itself, without pulling the README:
+
+```sh
+docker inspect --format '{{ index .Config.Labels "org.dillix.manticore-ci.engine-version" }}' \
+  ghcr.io/dillix/manticore-ci:2.0.0
+```
+
+**This image and [dillix/manticore-docker](https://github.com/dillix/manticore-docker) must run the same engine version. Bumping one means bumping the other.** CI testing against a different engine than production defeats the purpose of the image — the whole reason it exists is that the authenticated round trip CI exercises is the one production runs. Bumping the engine here is a new release of this image, so it gets a new row above.
+
+There is no `latest` tag. A floating tag on an engine-pinned image is a way to silently drift onto a different engine than production while nothing in the pipeline changes. Pin the exact tag.
+
+*(1.x is not in the table: those releases were the Caddy proxy and contained no engine of their own.)*
 
 ## Releasing
 
 Push a `vX.Y.Z` git tag:
 
 ```sh
-git tag v1.1.0
-git push origin v1.1.0
+git tag v2.0.0
+git push origin v2.0.0
 ```
 
-GitHub Actions builds the image and pushes it to GHCR as `ghcr.io/dillix/manticore-ci-proxy:X.Y.Z` (plus `X.Y` and `latest`).
+GitHub Actions pushes `ghcr.io/dillix/manticore-ci:X.Y.Z` and `:X.Y`. Before it builds anything it reads the engine version from the `Dockerfile`'s `FROM` line and checks it against the `org.dillix.manticore-ci.engine-version` label; if the version cannot be read, does not look like `N.N.N`, or disagrees with the label, the build fails in seconds. That guard is why the label can be trusted to say which engine an image carries.
 
-The GHCR package is already public (set once after the first publish: Profile → Packages → `manticore-ci-proxy` → Package settings → Change visibility → Public), so drupalcode.org CI can pull it anonymously.
+Add the new release to the table under [Version pinning](#version-pinning) in the same commit.
 
-Note the mismatch: the repository is `manticore-ci`, but the published package is still `manticore-ci-proxy`. GHCR packages can't be renamed, so that's the name it keeps until a new image is published under the new name — a later, separate piece of work. When that happens, the new package starts out private again and will need the same one-time visibility change before drupalcode.org can pull it anonymously.
+## The GHCR package
+
+**2.0.0 is the first release under the new name.** The proxy is gone, which breaks every consumer, so the major version moves and so does the package.
+
+The old package, `manticore-ci-proxy`, keeps its `1.1.0` tag and stays public. Anything still pointing at it keeps working, untouched.
+
+The new package, `manticore-ci`, is **created private by GHCR** and must be made public by hand before drupalcode.org can pull it anonymously. Once, after the first successful publish:
+
+**Profile → Packages → `manticore-ci` → Package settings → Change visibility → Public**
+
+Until that is done, CI on drupalcode.org cannot pull the image at all.
+
+The 1.x README carried a note that the published package name did not match the repository name. That was true only while `manticore-ci-proxy` was the only package this repository had published; publishing 2.0.0 creates `manticore-ci`, which matches, and the note is removed here because it stopped being true at that publish.
+
+## Migrating from 1.x
+
+1. **Two services become one.** Delete the `manticore-proxy` service. The engine service keeps its `manticore` alias and its `searchd_not_terms_only_allowed` variable, and its image becomes `ghcr.io/dillix/manticore-ci:2.0.0`.
+2. **`MANTICORE_URL`** goes from `http://manticore-proxy:8080` to `http://manticore:9308` — the engine directly, on its own HTTP port. The 8080 listener existed only because two containers could not both bind 9308 in a shared Kubernetes pod; with one container there is no collision left to avoid.
+3. **`MANTICORE_PASSWORD`** goes from `test` to something at least 8 characters — `ci-test-password` to match the image default. `test` is rejected by the engine, so this one is not optional.
+4. **Delete the first, anonymous wait loop.** Do not retarget it. Under engine-native auth that request is 401 forever and `curl -sf` treats 401 as failure, so the loop can never exit and the job dies at its own 60-second `timeout`. There is no anonymous readiness signal to point it at — that is exactly what makes the authenticated poll necessary.
+5. **The second, authenticated wait loop survives.** It needs its host changed, and its success condition tightened from `curl -sf` to an explicit `= "200"` — see [How to use it](#how-to-use-it) for why 403 matters here.
+6. **The negative 401 guard survives** and gets stronger. It used to catch the proxy failing to bind and its alias resolving to the unauthenticated engine instead. Retargeted at the engine, it now proves something more fundamental: that `searchd_auth` took effect at all. Keep it.
