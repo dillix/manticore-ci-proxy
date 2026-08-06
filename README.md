@@ -162,11 +162,16 @@ Add the new release to the table under [Version pinning](#version-pinning) in th
 
 The old package, `manticore-ci-proxy`, keeps its `1.1.0` tag and stays public. Anything still pointing at it keeps working, untouched.
 
-The new package, `manticore-ci`, is **created private by GHCR** and must be made public by hand before drupalcode.org can pull it anonymously. Once, after the first successful publish:
+The new package, `manticore-ci`, came out publicly readable with no manual visibility step after the first publish. That is an observation about this one package, not documented GHCR behavior, so verify it rather than assume it holds for future publishes. Confirm an anonymous pull works with a token request against the registry API, which needs no local Docker login state:
 
-**Profile → Packages → `manticore-ci` → Package settings → Change visibility → Public**
+```sh
+token=$(curl -sf "https://ghcr.io/token?scope=repository:dillix/manticore-ci:pull" | jq -r .token)
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $token" https://ghcr.io/v2/dillix/manticore-ci/manifests/2.0.0
+```
 
-Until that is done, CI on drupalcode.org cannot pull the image at all.
+A `200` confirms it. `docker pull ghcr.io/dillix/manticore-ci:2.0.0` from somewhere with no `docker login ghcr.io` in effect works too, less precisely.
+
+If it fails, the package came up private and must be flipped by hand under **Profile → Packages → `manticore-ci` → Package settings → Change visibility → Public** — until that is done, CI on drupalcode.org cannot pull the image at all.
 
 The 1.x README carried a note that the published package name did not match the repository name. That was true only while `manticore-ci-proxy` was the only package this repository had published; publishing 2.0.0 creates `manticore-ci`, which matches, and the note is removed here because it stopped being true at that publish.
 

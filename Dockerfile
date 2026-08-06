@@ -6,7 +6,8 @@
 FROM manticoresearch/manticore:27.1.5
 
 LABEL org.opencontainers.image.title="manticore-ci"
-LABEL org.opencontainers.image.description="Manticore Search with self-bootstrapping engine-native auth, for search_api_manticore CI"
+# org.opencontainers.image.description is set in .github/workflows/publish.yml,
+# not here — see the docker/metadata-action step's `labels:` input.
 LABEL org.opencontainers.image.source="https://github.com/dillix/manticore-ci"
 LABEL org.opencontainers.image.base.name="manticoresearch/manticore:27.1.5"
 # For anyone inspecting the image: the published tag is plain semver and does

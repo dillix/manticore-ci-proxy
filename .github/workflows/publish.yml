@@ -73,6 +73,16 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/dillix/manticore-ci
+          # org.opencontainers.image.description otherwise defaults to the
+          # GitHub repository's About field, a web UI field anyone can edit
+          # by hand, which then silently overrides the Dockerfile's LABEL.
+          # Setting it explicitly here makes this workflow the single source
+          # of truth; see the comment at Dockerfile:9 for the label this
+          # replaces.
+          labels: >-
+            org.opencontainers.image.description=CI-only Manticore image: the
+            engine bootstraps its own authentication from its entrypoint, so
+            no proxy is needed in front of it. Never used in production.
           # Plain semver tags: 2.0.0 and 2.0. No engine suffix.
           #
           # An earlier design published X.Y.Z-mc<engine>. It was dropped because
