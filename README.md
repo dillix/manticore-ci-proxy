@@ -32,12 +32,12 @@ variables:
 
 .with-manticore: &with-manticore
   - alias: manticore
-    name: ghcr.io/dillix/manticore-ci:2.0.0
+    name: ghcr.io/dillix/manticore-ci:3.0
     variables:
       searchd_not_terms_only_allowed: "1"
 ```
 
-One service, not two. Always pin an exact tag; there is no `latest` to fall back on.
+One service, not two. Pin at least `major.minor` — a patch release never changes the engine, so `3.0` picks up bootstrap fixes automatically without drifting off the engine version production runs. There is no `latest` to float across majors.
 
 Then wait for it, and **poll for HTTP 200 specifically**:
 
@@ -124,32 +124,41 @@ Logs from every service container are then streamed into the job trace alongside
 
 ## Version pinning
 
-Image tags are plain semver — `2.0.0`, `2.0`. The tag does not name the engine, so use this table to find which engine a release carries:
+Image tags are plain semver — `3.0.0`, `3.0`. The tag does not name the engine, so use this table to find which engine a release carries:
 
 | Image tag | Manticore engine |
 |---|---|
 | `2.0.0` | 27.1.5 |
+| `3.0.0` | 29.0.2 |
 
-Add a row per release. The engine a given image carries is also readable from the image itself, without pulling the README:
+Add a row when the engine changes, not on every release — a patch bump like `2.0.1` or `2.0.2` never changes the engine, so it carries the same row as `2.0.0` above. The engine a given image carries is also readable from the image itself, without pulling the README:
 
 ```sh
 docker inspect --format '{{ index .Config.Labels "org.dillix.manticore-ci.engine-version" }}' \
-  ghcr.io/dillix/manticore-ci:2.0.0
+  ghcr.io/dillix/manticore-ci:3.0.0
 ```
 
-**This image and [dillix/manticore-docker](https://github.com/dillix/manticore-docker) must run the same engine version. Bumping one means bumping the other.** CI testing against a different engine than production defeats the purpose of the image — the whole reason it exists is that the authenticated round trip CI exercises is the one production runs. Bumping the engine here is a new release of this image, so it gets a new row above.
+**This image and [dillix/manticore-docker](https://github.com/dillix/manticore-docker) must run the same engine version. Bumping one means bumping the other.** CI testing against a different engine than production defeats the purpose of the image — the whole reason it exists is that the authenticated round trip CI exercises is the one production runs. Bumping the engine here is what earns a new row above — not every release does, only the ones that change the engine.
 
-There is no `latest` tag. A floating tag on an engine-pinned image is a way to silently drift onto a different engine than production while nothing in the pipeline changes. Pin the exact tag.
+There is no `latest` tag, and no bare-major tag either — only `X.Y.Z` and `X.Y` are published. A tag that floats across majors is exactly how you'd silently drift onto a different engine than production while nothing in the pipeline changes — that's what `latest` would do, so it isn't published. `3.0` floats only across patch releases within its minor, and that's enough: an engine change is always a new major (see [Versioning policy](#versioning-policy)), so nothing this workflow tags can drift the engine.
 
 *(1.x is not in the table: those releases were the Caddy proxy and contained no engine of their own.)*
 
+## Versioning policy
+
+- **An engine version change is always a new major.** This image's major version tracks the engine it carries, not its own feature set — nothing else moves the major.
+- **`latest` is deliberately not published.** A tag that floats across majors would drift onto a different engine than production with nothing in the pipeline signaling it.
+- **No `-mc<engine>` suffix is used.** The engine version is not encoded into the tag itself; it lives in the [version-pinning table](#version-pinning) above and in the `org.dillix.manticore-ci.engine-version` label.
+
+Previously this rule lived only in git tag messages.
+
 ## Releasing
 
-Push a `vX.Y.Z` git tag:
+Push an annotated `vX.Y.Z` git tag:
 
 ```sh
-git tag v2.0.0
-git push origin v2.0.0
+git tag -a v3.0.0 -m "Bump engine to 29.0.2"
+git push origin v3.0.0
 ```
 
 GitHub Actions pushes `ghcr.io/dillix/manticore-ci:X.Y.Z` and `:X.Y`. Before it builds anything it reads the engine version from the `Dockerfile`'s `FROM` line and checks it against the `org.dillix.manticore-ci.engine-version` label; if the version cannot be read, does not look like `N.N.N`, or disagrees with the label, the build fails in seconds. That guard is why the label can be trusted to say which engine an image carries.
@@ -166,10 +175,10 @@ The new package, `manticore-ci`, came out publicly readable with no manual visib
 
 ```sh
 token=$(curl -sf "https://ghcr.io/token?scope=repository:dillix/manticore-ci:pull" | jq -r .token)
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $token" https://ghcr.io/v2/dillix/manticore-ci/manifests/2.0.0
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $token" https://ghcr.io/v2/dillix/manticore-ci/manifests/3.0.0
 ```
 
-A `200` confirms it. `docker pull ghcr.io/dillix/manticore-ci:2.0.0` from somewhere with no `docker login ghcr.io` in effect works too, less precisely.
+A `200` confirms it. `docker pull ghcr.io/dillix/manticore-ci:3.0.0` from somewhere with no `docker login ghcr.io` in effect works too, less precisely.
 
 If it fails, the package came up private and must be flipped by hand under **Profile → Packages → `manticore-ci` → Package settings → Change visibility → Public** — until that is done, CI on drupalcode.org cannot pull the image at all.
 
@@ -177,7 +186,7 @@ The 1.x README carried a note that the published package name did not match the 
 
 ## Migrating from 1.x
 
-1. **Two services become one.** Delete the `manticore-proxy` service. The engine service keeps its `manticore` alias and its `searchd_not_terms_only_allowed` variable, and its image becomes `ghcr.io/dillix/manticore-ci:2.0.0`.
+1. **Two services become one.** Delete the `manticore-proxy` service. The engine service keeps its `manticore` alias and its `searchd_not_terms_only_allowed` variable, and its image becomes `ghcr.io/dillix/manticore-ci:3.0`.
 2. **`MANTICORE_URL`** goes from `http://manticore-proxy:8080` to `http://manticore:9308` — the engine directly, on its own HTTP port. The 8080 listener existed only because two containers could not both bind 9308 in a shared Kubernetes pod; with one container there is no collision left to avoid.
 3. **`MANTICORE_PASSWORD`** goes from `test` to something at least 8 characters — `ci-test-password` to match the image default. `test` is rejected by the engine, so this one is not optional.
 4. **Delete the first, anonymous wait loop.** Do not retarget it. Under engine-native auth that request is 401 forever and `curl -sf` treats 401 as failure, so the loop can never exit and the job dies at its own 60-second `timeout`. There is no anonymous readiness signal to point it at — that is exactly what makes the authenticated poll necessary.

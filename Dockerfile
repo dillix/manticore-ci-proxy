@@ -3,19 +3,19 @@
 #
 # Pinned deliberately, never floated: CI must test against the same engine
 # version production runs (dillix/manticore-docker). Bump both together.
-FROM manticoresearch/manticore:27.1.5
+FROM manticoresearch/manticore:29.0.2
 
 LABEL org.opencontainers.image.title="manticore-ci"
 # org.opencontainers.image.description is set in .github/workflows/publish.yml,
 # not here — see the docker/metadata-action step's `labels:` input.
 LABEL org.opencontainers.image.source="https://github.com/dillix/manticore-ci"
-LABEL org.opencontainers.image.base.name="manticoresearch/manticore:27.1.5"
+LABEL org.opencontainers.image.base.name="manticoresearch/manticore:29.0.2"
 # For anyone inspecting the image: the published tag is plain semver and does
 # not name the engine, so this label is how a pulled image says which engine it
 # carries. The FROM line above is the source of truth; the publish workflow
 # fails the build if the two disagree, so the duplication is a guard, not a
 # hazard. Bump both together.
-LABEL org.dillix.manticore-ci.engine-version="27.1.5"
+LABEL org.dillix.manticore-ci.engine-version="29.0.2"
 
 # Baked in, not required from the caller: a GitLab CI service definition cannot
 # easily pass environment, and an image whose whole purpose is authentication
